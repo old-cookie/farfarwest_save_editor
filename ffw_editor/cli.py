@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from .crypto import derive_key, decrypt, encrypt
+from .crypto import CURRENT, derive_key, decrypt, encrypt, pack, unpack
 from .gvas   import GvasFile
 
 
@@ -110,7 +110,9 @@ def cmd_pack(args):
 
 def cmd_roundtrip(args):
     key = _resolve_key(args, args.src)
-    pt = decrypt(Path(args.src).read_bytes(), key)
+    raw = Path(args.src).read_bytes()
+    pt, fmt = unpack(raw, key)
+    print(f"[i] container format v{fmt.container}")
     gf = GvasFile.parse(pt)
     re_pt = gf.serialize()
     if re_pt != pt:
@@ -124,7 +126,10 @@ def cmd_roundtrip(args):
         if len(re_pt) != len(pt):
             print(f"[!] size differs: orig={len(pt)} new={len(re_pt)}")
         sys.exit("[!] round-trip mismatch")
-    Path(args.dst).write_bytes(encrypt(re_pt, key))
+    out = pack(re_pt, key, fmt, iv=raw[:16])
+    if fmt.container == 2 and out != raw:
+        sys.exit("[!] re-encrypted file differs from original")
+    Path(args.dst).write_bytes(out)
     print(f"[+] OK: round-trip is byte-identical. encrypted -> {args.dst}")
 
 

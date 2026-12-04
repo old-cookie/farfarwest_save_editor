@@ -39,12 +39,27 @@ def _challenges(props: list[dict]):
     return ch["value"]["items"] if ch else []
 
 
+def _find_inventory_amount(props, item_name: str):
+    aliases = {
+        "itemIce": ("itemIce", "itemFrost"),
+        "itemFrost": ("itemFrost", "itemIce"),
+        "itemCactus": ("itemCactus",),
+    }.get(item_name, (item_name,))
+    for name, amount in _inventory_entries(props):
+        if name in aliases:
+            return amount
+    return None
+
+
 # --- preset implementations ----------------------------------------------
 
 def preset_max_money(props):
+    """Max every currency the save has (moneyGold, moneySoul, moneyTicket,
+    moneyFishcoin, moneyBlueprint, event currencies, ...). Skips the
+    *Cauldron entries: those track event deposits, not spendable money."""
     n = 0
     for name, amt in _inventory_entries(props):
-        if name in ("moneyGold", "moneySoul", "moneyTicket"):
+        if name.startswith("money") and not name.endswith("Cauldron"):
             amt["value"] = 999_999
             n += 1
     return I18N.t("msg_currency_stacks", n=n)
@@ -57,6 +72,10 @@ def preset_max_item_levels(props):
         if key.startswith("item") and key.endswith("Lvl"):
             item["value"] = 100
             n += 1
+            # Synchronize only a game-created XP record. Never add entries.
+            amount = _find_inventory_amount(props, key[:-3])
+            if amount is not None:
+                amount["value"] = 100_000
     return I18N.t("msg_item_levels", n=n)
 
 
@@ -95,8 +114,10 @@ def preset_unlock_jokers(props):
 
 
 def preset_stack_items(props):
-    """Stack consumable / weapon items to 99,999. Skips fragments,
-    prestige unlocks, upgrade slot counters, and the special weapons."""
+    """'item*' inventory amounts are XP records (1,000 XP per level), not
+    item stacks, so this sets every hero/weapon/spell/utility XP record to
+    level 100. Uses the same value as Max Item Levels so the two presets
+    agree. Skips fragments and prestige counters."""
     skip_suffixes = ("Fragment", "Prestige")
     n = 0
     for name, amt in _inventory_entries(props):
@@ -104,52 +125,73 @@ def preset_stack_items(props):
             continue
         if any(name.endswith(s) for s in skip_suffixes):
             continue
-        if name.startswith("upgradeSlot"):
-            continue
-        amt["value"] = 99_999
+        amt["value"] = 100_000
         n += 1
     return I18N.t("msg_stacked_items", n=n)
 
 
-# Per-item upgrade caps. Conservative: pick a value that the player has
-# already reached for that key somewhere in this save, so the game accepts
-# it. For things we haven't seen we fall back to 99.
-UPGRADE_CAPS = {
-    "itemHero":        {"jokerUpgradeJumpHeight": 10, "jokerUpgradeHeroSpeed": 10,
-                        "jokerUpgradeSpellCooldownReduction": 10, "jokerUpgradeHeal": 10},
-    "itemBoomerang":   {"jokerUpgradeBoomerangRange": 10, "jokerUpgradeBoomerangLingeringTime": 10,
-                        "jokerUpgradeDrawSpeed": 10, "jokerUpgradeLifesteal_Lower": 10},
-    "itemQuadCylinder":{"jokerUpgradeFireRate": 10, "jokerUpgradeClipSize": 10},
-    "itemBow":         {"jokerUpgradeBendSpeed": 16, "jokerUpgradeDrawSpeed": 16,
-                        "jokerUpgradeTotalAmmoBagB": 16, "jokerUpgradeDamage": 16},
-    "itemDualRevolver":{"jokerUpgradeDrawSpeed": 16, "jokerUpgradeAccuracy": 16,
-                        "jokerUpgradeDamage": 16, "jokerUpgradeReloadSpeed": 16},
-    "itemShotgun":     {"jokerUpgradeFireRate": 16, "jokerUpgradeAccuracy": 16,
-                        "jokerUpgradeDrawSpeed": 16, "jokerUpgradeReloadSpeed": 16,
-                        "jokerUpgradeClipSize": 16, "jokerUpgradeDamage": 16},
-    "itemMinigun":     {"jokerUpgradeAccuracy": 16, "jokerUpgradeFirerateB": 16,
-                        "jokerUpgradeDamage": 16, "jokerUpgradeTotalAmmoBagC": 16,
-                        "jokerUpgradeDrawSpeed": 16},
-    "itemLongRanger":  {"jokerUpgradeFireRate": 16, "jokerUpgradeClipSize": 16},
+# Upgrade tweaks are limited by a per-item point budget:
+#   budget = purchasedUpgradeSlot<item> (bought with gold, max 20)
+#          + upgradeSlot<item>          (bought with prestige points,
+#                                        max 2 per prestige)
+# The game silently truncates anything above the budget, which is why the
+# old "set every tweak to 16" preset did nothing useful. Per-tweak caps
+# below are the ceilings the game kept in real saves (Damage always 8,
+# Lifesteal 5); anything unknown falls back to 16.
+TWEAK_CAPS = {
+    "jokerUpgradeDamage": 8,
+    "jokerUpgradeLifesteal": 5,
+    "jokerUpgradeLifesteal_Lower": 5,
+    "jokerUpgradeBoomerangLingeringTime": 5,
 }
+DEFAULT_TWEAK_CAP = 16
+SLOTS_PER_PRESTIGE = 2
+
+
+def _tweak_cap(key: str) -> int:
+    return TWEAK_CAPS.get(key, DEFAULT_TWEAK_CAP)
 
 
 def preset_max_upgrades(props):
     ups = _find(props, "itemsUpgrades")
     if not ups:
         return "itemsUpgrades not found"
-    n = 0
+    inv = {name: amt for name, amt in _inventory_entries(props)}
+    raised_slots = 0
+    filled = 0
     for item in ups["value"]["items"]:
         item_name = str(item["key"])
         tweaks_p = next((p for p in item["value"] if _short(p["_name"]) == "tweaks"), None)
         if not tweaks_p:
             continue
-        caps = UPGRADE_CAPS.get(item_name, {})
-        for tw in tweaks_p["value"]["items"]:
-            cap = caps.get(str(tw["key"]), max(int(tw.get("value", 0)), 16))
-            tw["value"] = cap
-            n += 1
-    return I18N.t("msg_maxed_upgrades", n=n)
+
+        # Max out prestige-bought slots, only if the game already created
+        # the counter (never invent inventory entries).
+        slot_p = inv.get(f"upgradeSlot{item_name}")
+        prestige_p = inv.get(f"{item_name}Prestige")
+        if slot_p is not None and prestige_p is not None:
+            want = int(prestige_p["value"]) * SLOTS_PER_PRESTIGE
+            if int(slot_p["value"]) < want:
+                slot_p["value"] = want
+                raised_slots += 1
+
+        purchased = inv.get(f"purchasedUpgradeSlot{item_name}")
+        budget = (int(purchased["value"]) if purchased else 0) + \
+                 (int(slot_p["value"]) if slot_p is not None else 0)
+        tweaks = tweaks_p["value"]["items"]
+        free = budget - sum(int(t["value"]) for t in tweaks)
+
+        # Spend unspent points, filling each tweak up to its cap in order.
+        for tw in tweaks:
+            if free <= 0:
+                break
+            room = _tweak_cap(str(tw["key"])) - int(tw["value"])
+            if room > 0:
+                add = min(room, free)
+                tw["value"] = int(tw["value"]) + add
+                free -= add
+                filled += add
+    return I18N.t("msg_maxed_upgrades_v9", points=filled, slots=raised_slots)
 
 
 def preset_complete_challenges(props):
@@ -176,11 +218,17 @@ def preset_complete_challenges(props):
 
 
 def preset_equip_legend_title(props):
+    # The game's real ID is a pun: titleLegendOfTheFearFearWest. Equip
+    # whichever Legend title the save actually owns.
     title_p = _find(props, "title")
-    if title_p:
-        title_p["value"] = "titleLegendOfTheFarFarWest"
-        return I18N.t("msg_equipped_legend")
-    return I18N.t("err_title_not_found")
+    if not title_p:
+        return I18N.t("err_title_not_found")
+    owned = [n for n, a in _inventory_entries(props)
+             if n.startswith("titleLegendOf") and int(a["value"]) >= 1]
+    if not owned:
+        return I18N.t("err_legend_not_owned")
+    title_p["value"] = owned[0]
+    return I18N.t("msg_equipped_legend")
 
 
 # --- registry ------------------------------------------------------------
@@ -227,9 +275,10 @@ PRESETS: list[Preset] = [
     Preset("items",        "preset_items_name",
            "preset_items_desc",
            preset_stack_items),
-    Preset("challenges",   "preset_challenges_name",
-           "preset_challenges_desc",
-           preset_complete_challenges),
+    # "Complete All Challenges" is disabled: the save only holds stat
+    # counters, not the real challenge IDs, so it could only mark quest
+    # challenges as "reward claimed" - which blocks those rewards instead
+    # of granting them. Kept in code for reference.
     Preset("legend",       "preset_legend_name",
            "preset_legend_desc",
            preset_equip_legend_title),
