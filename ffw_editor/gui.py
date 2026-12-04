@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import shutil
 import sys
@@ -14,7 +15,7 @@ import tkinter.font as tkfont
 from tkinter import ttk
 from ctypes import wintypes
 
-from .crypto import decrypt, derive_key, encrypt
+from .crypto import CURRENT, SaveFormat, derive_key, pack, unpack
 from .gvas import GvasFile
 from .presets import PRESETS, apply_presets
 from .i18n import I18N
@@ -22,6 +23,9 @@ from .i18n import I18N
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_SAVE = ROOT_DIR
+_LOCALAPPDATA = os.environ.get("LOCALAPPDATA")
+GAME_SAVE_DIR = (Path(_LOCALAPPDATA) / "FarFarWest" / "Saved" / "SaveGames"
+                 if _LOCALAPPDATA else ROOT_DIR)
 PARTY_SUFFIX = "NicoArnoEvilRaptorFireshineRobbo"
 INT32_MAX = 2147483647
 WM_DROPFILES = 0x0233
@@ -129,6 +133,7 @@ class SaveEditor(tk.Tk):
         self.key: bytes | None = None
         self.save_path: Path | None = None
         self.gvas: GvasFile | None = None
+        self.save_format: SaveFormat = CURRENT
         self.tables: dict[str, dict[str, Any]] = {}
         self.pages: dict[str, ttk.Frame] = {}
         self.nav_buttons: dict[str, tk.Label] = {}
@@ -176,15 +181,16 @@ class SaveEditor(tk.Tk):
             self.status_var.set(I18N.t("status_default"))
 
     def _default_save_path(self) -> Path | None:
-        if not DEFAULT_SAVE.exists():
-            return None
-        candidates = [
-            p for p in DEFAULT_SAVE.glob("*.save")
-            if re.match(r"^\d+$", p.stem)  # SteamID-only, not backups
-        ]
-        if not candidates:
-            return None
-        return max(candidates, key=lambda p: p.stat().st_mtime)
+        for folder in (GAME_SAVE_DIR, DEFAULT_SAVE):
+            if not folder.exists():
+                continue
+            candidates = [
+                p for p in folder.glob("*.save")
+                if re.match(r"^\d+$", p.stem)  # SteamID-only, not backups
+            ]
+            if candidates:
+                return max(candidates, key=lambda p: p.stat().st_mtime)
+        return None
 
     # ---- styling --------------------------------------------------------
     def _init_styles(self):
@@ -502,7 +508,7 @@ class SaveEditor(tk.Tk):
     def open_save(self):
         path = filedialog.askopenfilename(
             title=I18N.t("open"),
-            initialdir=str(ROOT_DIR),
+            initialdir=str(self.save_path.parent if self.save_path else GAME_SAVE_DIR),
             filetypes=[(I18N.t("save"), "*.save"), (I18N.t("other"), "*.*")],
         )
         if path:
@@ -511,8 +517,9 @@ class SaveEditor(tk.Tk):
     def load_save(self, path: Path):
         try:
             self.key = _load_key(path)
-            plaintext = decrypt(path.read_bytes(), self.key)
+            plaintext, fmt = unpack(path.read_bytes(), self.key)
             self.gvas = GvasFile.parse(plaintext)
+            self.save_format = fmt
             self.save_path = path
             self.file_label_var.set(path.name)
             self.rebuild_rows()
@@ -535,7 +542,7 @@ class SaveEditor(tk.Tk):
             return
         path = filedialog.asksaveasfilename(
             title=I18N.t("save_as"),
-            initialdir=str(ROOT_DIR),
+            initialdir=str(self.save_path.parent if self.save_path else GAME_SAVE_DIR),
             initialfile=self.save_path.name if self.save_path else "edited.save",
             defaultextension=".save",
             filetypes=[(I18N.t("save"), "*.save"), (I18N.t("other"), "*.*")],
@@ -552,7 +559,7 @@ class SaveEditor(tk.Tk):
             return
         try:
             plaintext = self.gvas.serialize()
-            encrypted = encrypt(plaintext, self.key)
+            encrypted = pack(plaintext, self.key, self.save_format)
             if make_backup and path.exists():
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 backup = path.with_name(f"{path.stem}.backup_gui_{stamp}{path.suffix}")
@@ -713,10 +720,26 @@ class SaveEditor(tk.Tk):
         for item in challenges["value"]["items"]:
             key = str(item["key"])
             linked = ""
+            amount_prop = None
             if key.startswith("item") and key.endswith("Lvl"):
                 amount_prop = self._find_inventory_amount_prop(key[:-3])
                 if amount_prop is not None:
                     linked = _display_value(amount_prop["value"])
+
+            # Frost/Cactus are special in Frostburn-era saves: itemIceLvl and
+            # itemCactusLvl are challenge/progression counters and may be stale.
+            # Once the game has created itemIce/itemCactus in runtimeInventory,
+            # the actual in-game level is derived from that XP amount. Display
+            # and edit the effective XP-backed level instead of the counter.
+            if key in ("itemIceLvl", "itemCactusLvl") and amount_prop is not None:
+                rows.append(EditRow(
+                    f"levels:{key}",
+                    (key, linked, _display_value(self._level_from_amount(int(amount_prop["value"])))),
+                    lambda p=amount_prop: self._level_from_amount(int(p["value"])),
+                    lambda value, it=item, p=amount_prop: self._set_effective_magic_level(it, p, value),
+                ))
+                continue
+
             rows.append(EditRow(
                 f"levels:{key}",
                 (key, linked, _display_value(item["value"])),
@@ -835,6 +858,26 @@ class SaveEditor(tk.Tk):
                 old_amount = int(amount_prop.get("value", 0))
                 new_amount = self._amount_for_level(value, old_amount)
                 amount_prop["value"] = min(new_amount, INT32_MAX)
+            elif item_name in ("itemIce", "itemCactus"):
+                # Do not invent a runtimeInventory row. v6 proved that doing
+                # so makes the game reject otherwise valid saves.
+                self.status_var.set(
+                    f"{item_name}: level counter changed, but no game-created XP record exists; "
+                    "XP was left untouched to keep the save valid."
+                )
+
+    def _set_effective_magic_level(self, challenge_item: dict, amount_prop: dict, value):
+        """Set a Frost/Cactus level through its game-created XP record.
+
+        Never creates inventory entries.  The XP remainder is preserved so a
+        level edit does not unnecessarily erase legitimate progress within the
+        level.  The challenge counter is synchronized for consistency, but the
+        runtimeInventory amount is the authoritative gameplay value.
+        """
+        level = max(1, int(value))
+        old_amount = int(amount_prop.get("value", 0))
+        amount_prop["value"] = min(self._amount_for_level(level, old_amount), INT32_MAX)
+        challenge_item["value"] = level
 
     def _set_inventory_amount(self, item_name: str, amount_prop: dict, value):
         amount_prop["value"] = value
@@ -854,12 +897,20 @@ class SaveEditor(tk.Tk):
         return max(level - 1, 0) * 1000 + progress_into_level
 
     def _find_inventory_amount_prop(self, item_name: str) -> dict | None:
+        # Never synthesize runtimeInventory entries. Frostburn-era saves may
+        # use either the legacy internal Ice name or the displayed Frost name,
+        # so recognize both only when the game has already created the record.
+        aliases = {
+            "itemIce": ("itemIce", "itemFrost"),
+            "itemFrost": ("itemFrost", "itemIce"),
+            "itemCactus": ("itemCactus",),
+        }.get(item_name, (item_name,))
         inventory = self._find_prop("runtimeInventory")
         if not inventory:
             return None
         for item_props in inventory["value"]:
             name_prop = next((p for p in item_props if _short_name(p["_name"]) == "name"), None)
-            if name_prop and name_prop.get("value") == item_name:
+            if name_prop and name_prop.get("value") in aliases:
                 return next((p for p in item_props if _short_name(p["_name"]) == "amount"), None)
         return None
 

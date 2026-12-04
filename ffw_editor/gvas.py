@@ -22,6 +22,13 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
+# Property-tag flag bits (UE 5.4+ tag format)
+TAG_ARRAY_INDEX = 0x01
+TAG_GUID = 0x02
+TAG_EXTENSIONS = 0x04
+TAG_BINARY_NATIVE = 0x08
+TAG_BOOL_TRUE = 0x10
+
 
 # ---------------------------------------------------------------------------
 # Low-level read/write primitives
@@ -249,15 +256,26 @@ def _read_property(r: Reader, name: str) -> dict[str, Any]:
     meta = _read_type_meta(r, type_)
     meta_raw = bytes(r.b[meta_start:r.p])
     size = r.i32()
-    terminator = r.u8()
-    if terminator != 0:
-        raise ValueError(f"expected 0 terminator for {name}, got {terminator}")
+    # UE 5.4+ property-tag flags byte:
+    #   0x01 HasArrayIndex (+i32)   0x02 HasPropertyGuid (+16 bytes)
+    #   0x04 HasPropertyExtensions  0x08 HasBinaryOrNativeSerialize
+    #   0x10 BoolTrue (BoolProperty value lives here, size == 0)
+    flags = r.u8()
+    if flags & ~(TAG_ARRAY_INDEX | TAG_GUID | TAG_BINARY_NATIVE | TAG_BOOL_TRUE):
+        raise ValueError(f"unsupported property tag flags 0x{flags:02X} for {name}")
+    extra_start = r.p
+    if flags & TAG_ARRAY_INDEX:
+        r.read(4)
+    if flags & TAG_GUID:
+        r.read(16)
+    tag_extra = bytes(r.b[extra_start:r.p])
 
     value_start = r.p
     value_end = value_start + size
     if value_end > len(r.b):
         raise EOFError(f"property {name} value overruns file (need {size}, have {len(r.b) - r.p})")
 
+    raw_bytes = bytes(r.b[value_start:value_end])
     p: dict[str, Any] = {
         "_name": name,
         "_type": type_,
@@ -265,8 +283,18 @@ def _read_property(r: Reader, name: str) -> dict[str, Any]:
         "_size": size,
         "_meta": meta,
         "_meta_raw": _b64(meta_raw),
+        "_raw_value": _b64(raw_bytes),
     }
     _flatten_meta(p, meta)
+    if flags:
+        p["_flags"] = flags
+    if tag_extra:
+        p["_tag_extra"] = _b64(tag_extra)
+
+    if type_ == "BoolProperty" and size == 0:
+        p["_bool_in_flags"] = True
+        p["value"] = bool(flags & TAG_BOOL_TRUE)
+        return p
 
     try:
         p["value"] = _read_value(r, type_, meta, size)
@@ -434,16 +462,28 @@ def _write_properties(w: Writer, props: list[dict[str, Any]]):
 def _write_property(w: Writer, p: dict[str, Any]):
     type_ = p["_type"]
     w.fstring(type_)
-    value = _write_value_bytes(p)
+    flags = int(p.get("_flags", 0))
+    if p.get("_bool_in_flags"):
+        flags = (flags & ~TAG_BOOL_TRUE) | (TAG_BOOL_TRUE if p["value"] else 0)
+        value = b""
+    else:
+        value = _write_value_bytes(p)
     w.write(_unb64(p["_meta_raw"]))
     w.i32(len(value))
-    w.u8(0)
+    w.u8(flags)
+    if "_tag_extra" in p:
+        w.write(_unb64(p["_tag_extra"]))
     w.write(value)
 
 
 def _write_value_bytes(p: dict[str, Any]) -> bytes:
     if "_raw" in p:
         return _unb64(p["_raw"])
+    if p.get("_type") == "IntProperty" and "_raw_value" in p:
+        raw = bytearray(_unb64(p["_raw_value"]))
+        if len(raw) >= 4:
+            raw[:4] = struct.pack("<i", int(p["value"]))
+            return bytes(raw)
     w = Writer()
     _write_value(w, p["_type"], p.get("_meta", {}), p["value"])
     if "_value_trailing" in p:

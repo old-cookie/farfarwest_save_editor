@@ -8,3 +8,9 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Save files (file names contain your SteamID)
+*.save
+*.sav
+*.save.bak
+*.tmp
